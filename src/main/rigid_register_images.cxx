@@ -397,22 +397,27 @@ RigidPhaseScaleTransformType::Pointer RigidScaleShearRegisterImages(ImageType3D:
 }
 
 
-RigidTransformType::Pointer RigidRegisterImagesEuler(ImageType3D::Pointer fixed_img, ImageType3D::Pointer moving_img,std::string metric_type,float lr,bool gd, RigidTransformType::Pointer in_trans)
+RigidTransformType::Pointer RigidRegisterImagesEuler(ImageType3D::Pointer fixed_img, ImageType3D::Pointer moving_img,std::string metric_type,float lr,bool gd, RigidTransformType::Pointer in_trans,bool disable_MI_multithreading)
 {
     int NITK= TORTOISE::GetAvailableITKThreadFor();
 
     typedef itk::MattesMutualInformationImageToImageMetricv4<ImageType3D,ImageType3D> MetricType3;
     MetricType3::Pointer m= MetricType3::New();
-    m->SetNumberOfHistogramBins(40);
-    //m->SetMaximumNumberOfWorkUnits(NITK);
-    m->SetMaximumNumberOfWorkUnits(1);
+    m->SetNumberOfHistogramBins(40);    
+    if(disable_MI_multithreading)
+        m->SetMaximumNumberOfWorkUnits(1);
+    else
+        m->SetMaximumNumberOfWorkUnits(NITK);
     m->SetFixedImage(fixed_img);
     m->SetMovingImage(moving_img);
 
     MetricType3::Pointer m4= MetricType3::New();
     m4->SetNumberOfHistogramBins(100);
-    //m4->SetMaximumNumberOfWorkUnits(NITK);
-    m4->SetMaximumNumberOfWorkUnits(1);
+    if(disable_MI_multithreading)
+        m4->SetMaximumNumberOfWorkUnits(1);
+    else
+        m4->SetMaximumNumberOfWorkUnits(NITK);
+
     m4->SetFixedImage(fixed_img);
     m4->SetMovingImage(moving_img);
 
@@ -422,6 +427,21 @@ RigidTransformType::Pointer RigidRegisterImagesEuler(ImageType3D::Pointer fixed_
     m2->SetFixedImage(fixed_img);
     m2->SetMovingImage(moving_img);
 
+    typedef itk::ANTSNeighborhoodCorrelationImageToImageMetricv4<ImageType3D,ImageType3D> MetricType5;
+    MetricType5::Pointer m5= MetricType5::New();
+    m5->SetMaximumNumberOfWorkUnits(NITK);
+    m5->SetFixedImage(fixed_img);
+    m5->SetMovingImage(moving_img);
+    itk::Size<3> rad; rad.Fill(3);
+    m5->SetRadius(rad);
+
+    typedef itk::MeanSquaresImageToImageMetricv4<ImageType3D,ImageType3D> MetricType6;
+    MetricType6::Pointer m6= MetricType6::New();
+    m6->SetMaximumNumberOfWorkUnits(NITK);
+    m6->SetFixedImage(fixed_img);
+    m6->SetMovingImage(moving_img);
+
+
     using MultiMetricType = itk::ObjectToObjectMultiMetricv4<3, 3,ImageType3D>;
     auto multiMetric = MultiMetricType::New();
 
@@ -430,11 +450,14 @@ RigidTransformType::Pointer RigidRegisterImagesEuler(ImageType3D::Pointer fixed_
     multiMetric->AddMetric(m);
     multiMetric->AddMetric(m4);
     multiMetric->AddMetric(m2);
+ //   multiMetric->AddMetric(m5);
 
     using MetricType =itk::ImageToImageMetricv4<ImageType3D,ImageType3D> ;
     MetricType::Pointer         metric        = nullptr;
     if(metric_type=="CC")
         metric=m2;
+    else if(metric_type=="MSD")
+        metric=m6;
     else
         metric=m;
 
@@ -494,11 +517,22 @@ RigidTransformType::Pointer RigidRegisterImagesEuler(ImageType3D::Pointer fixed_
         rigidRegistration->SetMovingImage( 1, moving_img );
         rigidRegistration->SetFixedImage( 2, fixed_img );
         rigidRegistration->SetMovingImage(2, moving_img );
+   //     rigidRegistration->SetFixedImage( 3, fixed_img );
+     //   rigidRegistration->SetMovingImage(3, moving_img );
     }
 
-    rigidRegistration->SetNumberOfWorkUnits(NITK);
-    rigidRegistration->GetMultiThreader()->SetMaximumNumberOfThreads(NITK);
-    rigidRegistration->GetMultiThreader()->SetNumberOfWorkUnits(NITK);
+    if(disable_MI_multithreading)
+    {
+        rigidRegistration->SetNumberOfWorkUnits(1);
+        rigidRegistration->GetMultiThreader()->SetMaximumNumberOfThreads(1);
+        rigidRegistration->GetMultiThreader()->SetNumberOfWorkUnits(1);
+    }
+    else
+    {
+        rigidRegistration->SetNumberOfWorkUnits(NITK);
+        rigidRegistration->GetMultiThreader()->SetMaximumNumberOfThreads(NITK);
+        rigidRegistration->GetMultiThreader()->SetNumberOfWorkUnits(NITK);
+    }
 
 
     RigidRegistrationType::ShrinkFactorsArrayType shrinkFactorsPerLevel;

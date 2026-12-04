@@ -15,6 +15,7 @@
 
 #include "rigid_register_images.h"
 
+
 #include "itkNearestNeighborInterpolateImageFunction.h"
 #include "itkResampleImageFilter.h"
 #include "itkImageDuplicator.h"
@@ -28,12 +29,15 @@
 #include "itkImageToHistogramFilter.h"
 #include "itkIntensityWindowingImageFilter.h"
 #include "itkHistogramMatchingImageFilter.h"
+#include "itkNeighborhoodOperatorImageFilter.h"
+#include "itkGaussianOperator.h"
+#include "itkCorrelationImageToImageMetricv4.h"
 
 #include "DRBUDDI_Diffeo.h"
 #include "../tools/ResampleDWIs/resample_dwis.h"
 
 #include "itkMeanSquaresImageToImageMetricv4.h"
-
+#include "itkRegionOfInterestImageFilter.h"
 
 DRBUDDI::DRBUDDI(std::string uname,std::string dname,std::vector<std::string> str_names,json mjson)
 {
@@ -415,8 +419,10 @@ DisplacementFieldType::Pointer DRBUDDI::CompositeToDispField(CompositeTransformT
 }
 
 
-DRBUDDI::RigidTransformType::Pointer DRBUDDI::DiffeoThenRigid(ImageType3D::Pointer b0_up_img, ImageType3D::Pointer b0_down_img,AffineTransformType::Pointer init_trans, double &val, ImageType3D::Pointer &new_b0)
+DRBUDDI::RigidTransformType::Pointer DRBUDDI::DiffeoThenRigid(ImageType3D::Pointer b0_up_img, ImageType3D::Pointer b0_down_img,AffineTransformType::Pointer init_trans, double &val, ImageType3D::Pointer &new_b0, ImageType3D::Pointer &after_preproc_b0_up, ImageType3D::Pointer &after_preproc_b0_down)
 {
+    bool disable_MI_mt=RegistrationSettings::get().getValue<bool>(std::string("disable_MI_mt"));
+
     itk::IdentityTransform<double,3>::Pointer  id=itk::IdentityTransform<double,3>::New();
     id->SetIdentity();
 
@@ -457,7 +463,8 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::DiffeoThenRigid(ImageType3D::Point
     val= metric->GetValue();
 
     RigidTransformType::Pointer rigid_CC= RigidRegisterImagesEuler(tnew_up_img,tnew_down_img,"CC",parser->getRigidLR());
-    RigidTransformType::Pointer rigid_MI= RigidRegisterImagesEuler(tnew_up_img,tnew_down_img,"MI",parser->getRigidLR());
+    //RigidTransformType::Pointer rigid_MI= RigidRegisterImagesEuler(tnew_up_img,tnew_down_img,"MI",parser->getRigidLR(),0,nullptr,disable_MI_mt);
+    RigidTransformType::Pointer rigid_MI= RigidRegisterImagesEuler(tnew_up_img,tnew_down_img,"MSD",parser->getRigidLR());
 
 
     float val_CC_diff, val_MI_diff;
@@ -522,17 +529,22 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::DiffeoThenRigid(ImageType3D::Point
     adder->Update();
     new_b0=adder->GetOutput();
 
+    after_preproc_b0_up= new_up;
+    after_preproc_b0_down=new_down;
+
     if(val_CC_diff<val_MI_diff)
         return rigid_CC;
 
-    return rigid_MI;;
+    return rigid_MI;
 
 }
 
 
 
-DRBUDDI::RigidTransformType::Pointer DRBUDDI::DiffeoThenRigid(ImageType3D::Pointer b0_up_img, ImageType3D::Pointer b0_down_img,RigidTransformType::Pointer init_trans, double &val, ImageType3D::Pointer &new_b0)
+DRBUDDI::RigidTransformType::Pointer DRBUDDI::DiffeoThenRigid(ImageType3D::Pointer b0_up_img, ImageType3D::Pointer b0_down_img,RigidTransformType::Pointer init_trans, double &val, ImageType3D::Pointer &new_b0,ImageType3D::Pointer &after_preproc_b0_up,ImageType3D::Pointer &after_preproc_b0_down)
 {
+    bool disable_MI_mt=RegistrationSettings::get().getValue<bool>(std::string("disable_MI_mt"));
+
     itk::IdentityTransform<double,3>::Pointer  id=itk::IdentityTransform<double,3>::New();
     id->SetIdentity();
 
@@ -573,7 +585,8 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::DiffeoThenRigid(ImageType3D::Point
     val= metric->GetValue();
 
     RigidTransformType::Pointer rigid_CC= RigidRegisterImagesEuler(tnew_up_img,tnew_down_img,"CC",parser->getRigidLR());
-    RigidTransformType::Pointer rigid_MI= RigidRegisterImagesEuler(tnew_up_img,tnew_down_img,"MI",parser->getRigidLR());
+    //RigidTransformType::Pointer rigid_MI= RigidRegisterImagesEuler(tnew_up_img,tnew_down_img,"MI",parser->getRigidLR(),0,nullptr,disable_MI_mt);
+    RigidTransformType::Pointer rigid_MI= RigidRegisterImagesEuler(tnew_up_img,tnew_down_img,"MSD",parser->getRigidLR());
 
 
     float val_CC_diff, val_MI_diff;
@@ -640,6 +653,9 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::DiffeoThenRigid(ImageType3D::Point
     adder->Update();
     new_b0=adder->GetOutput();
 
+    after_preproc_b0_up=new_up;
+    after_preproc_b0_down=new_down;
+
     return rigid_trans;
 }
 
@@ -647,24 +663,28 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 {
     (*stream)<<"Starting initial rigid of b0 down to b0 up registration."<<std::endl;
 
-    using ResampleImageFilterType = itk::ResampleImageFilter<ImageType3D, ImageType3D> ;
+    bool disable_MI_mt=RegistrationSettings::get().getValue<bool>(std::string("disable_MI_mt"));
+    std::string rigid_method_string="";
+#ifdef JOANAH_VERSION
+    rigid_method_string = RegistrationSettings::get().getValue<std::string>(std::string("DRBUDDI_JOANAH_override_rigid_reg_method"));
+#endif
 
+    using ResampleImageFilterType = itk::ResampleImageFilter<ImageType3D, ImageType3D> ;
     itk::IdentityTransform<double,3>::Pointer  id=itk::IdentityTransform<double,3>::New();
     id->SetIdentity();
 
     RigidTransformType::Pointer final_trans =nullptr;
 
     int phase_dim;
-    if(this->PE_string=="slice")
-    {
+    if(this->PE_string=="slice")    
         phase_dim=2;
+    else
+    {
         if(this->PE_string=="horizontal")
             phase_dim=0;
         else
             phase_dim=1;
     }
-
-
 
     if(parser->getRigidForHeavilyDistorted())
     {
@@ -672,25 +692,35 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
         std::vector<double> vals;
         std::vector<RigidTransformType::Pointer> rigids;
 
-        const int Niter=2;
+        const int Niter=1;
 
-
+        std::vector<std::string> messages_string_vector;
 
         ///////////////////////////////////////////////////////////////////////////////
         // First check if doing diffeomorphic FIRST is better than doing rigid first
+
+        if(rigid_method_string=="" || rigid_method_string=="D_R")
         {
+            messages_string_vector.push_back("BEST rigid registration using: DIFFEOMORPHIC + RIGID ");
+
             double val_diffeo_first;
             RigidTransformType::Pointer diffeo_first_rigid_trans=nullptr;
-            ImageType3D::Pointer new_img=nullptr;
+            ImageType3D::Pointer new_img=nullptr , after_preproc_b0_up=nullptr, after_preproc_b0_down=nullptr ;
             for(int iter=0; iter<Niter;iter++)
             {
-                diffeo_first_rigid_trans =  DiffeoThenRigid(b0_up_img,  b0_down_img, diffeo_first_rigid_trans, val_diffeo_first,new_img);
+                diffeo_first_rigid_trans =  DiffeoThenRigid(b0_up_img,  b0_down_img, diffeo_first_rigid_trans, val_diffeo_first,new_img,after_preproc_b0_up,after_preproc_b0_down);
             }
             imgs.push_back(new_img);
             vals.push_back(val_diffeo_first);
             rigids.push_back(diffeo_first_rigid_trans);
 
             (*stream)<<"Diffeo+rigid  similarity: " << val_diffeo_first<<std::endl;
+            (*stream)<<"Diffeo+Rigid  trans: " << diffeo_first_rigid_trans->GetParameters()<<std::endl;
+
+            #ifdef JOANAH_VERSION
+                writeImageD<ImageType3D>(after_preproc_b0_up,proc_folder+"/blip_up_b0_temp_preproc_D_R.nii");
+                writeImageD<ImageType3D>(after_preproc_b0_down,proc_folder+"/blip_down_b0_temp_preproc_D_R.nii");
+            #endif
         }
         ///////////////////////////////////////////////////////////////////////////////
 
@@ -700,13 +730,16 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
         // Second, check if translation+diffeo+rigid is better
 
         RigidTransformType::Pointer translation_first_trans=nullptr, translationXZ_first_trans=nullptr,rigid_first_trans=nullptr;
+        if(rigid_method_string=="" || rigid_method_string=="T_D_R")
         {
+            messages_string_vector.push_back("BEST rigid registration using: TRANSLATION + DIFFEOMORPHIC + RIGID");
+
             double val_translation_diffeo;
             RigidTransformType::Pointer translation_diffeo_rigid_trans=nullptr;
             float val_CC_tr, val_MI_tr;
 
             RigidTransformType::Pointer rigid_CC= TranslationRegisterImages(b0_up_img,b0_down_img,"CC");
-            RigidTransformType::Pointer rigid_MI= TranslationRegisterImages(b0_up_img,b0_down_img,"MI");
+            RigidTransformType::Pointer rigid_MI= TranslationRegisterImages(b0_up_img,b0_down_img,"MSD");
             {
 
                 ResampleImageFilterType::Pointer resampleFilter = ResampleImageFilterType::New();
@@ -758,10 +791,10 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
                 translation_first_trans=rigid_MI;
             }
 
-            ImageType3D::Pointer new_img=nullptr;
+            ImageType3D::Pointer new_img=nullptr , after_preproc_b0_up=nullptr, after_preproc_b0_down=nullptr ;
             for(int iter=0; iter<Niter;iter++)
             {
-                translation_diffeo_rigid_trans =  DiffeoThenRigid(b0_up_img,  b0_down_img, translation_diffeo_rigid_trans, val_translation_diffeo,new_img);
+                translation_diffeo_rigid_trans =  DiffeoThenRigid(b0_up_img,  b0_down_img, translation_diffeo_rigid_trans, val_translation_diffeo,new_img,after_preproc_b0_up,after_preproc_b0_down);
             }
             imgs.push_back(new_img);
             vals.push_back(val_translation_diffeo);
@@ -769,6 +802,11 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
             (*stream)<<"Translation+Diffeo+Rigid   similarity: " << val_translation_diffeo<<std::endl;
             (*stream)<<"Translation+Diffeo+Rigid  trans: " << translation_diffeo_rigid_trans->GetParameters()<<std::endl;
+
+            #ifdef JOANAH_VERSION
+                writeImageD<ImageType3D>(after_preproc_b0_up,proc_folder+"/blip_up_b0_temp_preproc_T_D_R.nii");
+                writeImageD<ImageType3D>(after_preproc_b0_down,proc_folder+"/blip_down_b0_temp_preproc_T_D_R.nii");
+            #endif
         }
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -777,13 +815,17 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
         ///////////////////////////////////////////////////////////////////////////////////////////////
         //Check if translation+rigid+diffeo+rigid is better
+        if(rigid_method_string=="" || rigid_method_string=="T_R_D_R")
         {
+            messages_string_vector.push_back("BEST rigid registration using: TRANSLATION + RIGID + DIFFEOMORPHIC + RIGID");
+
             double val_translation_rigid_diffeo;
             RigidTransformType::Pointer translation_rigid_diffeo_rigid_trans=nullptr;
             float val_CC_rigid, val_MI_rigid;
 
             RigidTransformType::Pointer rigid_CC=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"CC",0.4,0,translation_first_trans);
-            RigidTransformType::Pointer rigid_MI=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"MI",0.4,0,translation_first_trans);
+            //RigidTransformType::Pointer rigid_MI=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"MI",0.4,0,translation_first_trans,disable_MI_mt);
+            RigidTransformType::Pointer rigid_MI=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"MSD",0.4,0,translation_first_trans);
 
             {
                 ResampleImageFilterType::Pointer resampleFilter = ResampleImageFilterType::New();
@@ -828,10 +870,10 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
             else
                 translation_rigid_diffeo_rigid_trans=rigid_MI;
 
-            ImageType3D::Pointer new_img=nullptr;
+            ImageType3D::Pointer new_img=nullptr , after_preproc_b0_up=nullptr, after_preproc_b0_down=nullptr ;
             for(int iter=0; iter<Niter;iter++)
             {
-                translation_rigid_diffeo_rigid_trans =  DiffeoThenRigid(b0_up_img,  b0_down_img, translation_rigid_diffeo_rigid_trans, val_translation_rigid_diffeo,new_img);
+                translation_rigid_diffeo_rigid_trans =  DiffeoThenRigid(b0_up_img,  b0_down_img, translation_rigid_diffeo_rigid_trans, val_translation_rigid_diffeo,new_img,after_preproc_b0_up,after_preproc_b0_down);
             }
             imgs.push_back(new_img);
             vals.push_back(val_translation_rigid_diffeo);
@@ -839,6 +881,11 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
             (*stream)<<"Translation+Rigid+Diffeo+Rigid  similarity: " << val_translation_rigid_diffeo<<std::endl;
             (*stream)<<"Translation+Rigid+Diffeo+Rigid  trans: " << translation_rigid_diffeo_rigid_trans->GetParameters()<<std::endl;
+
+            #ifdef JOANAH_VERSION
+                        writeImageD<ImageType3D>(after_preproc_b0_up,proc_folder+"/blip_up_b0_temp_preproc_T_R_D_R.nii");
+                        writeImageD<ImageType3D>(after_preproc_b0_down,proc_folder+"/blip_down_b0_temp_preproc_T_R_D_R.nii");
+            #endif
         }
         //////////////////////////////////////////////////////////////////////////////////////////
 
@@ -846,13 +893,17 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
         /////////////////////////////////////////////////////////////////////////////////////////
         //check if the standard rigid+diffeo+rigid is better
+        if(rigid_method_string=="" || rigid_method_string=="R_D_R")
         {
+            messages_string_vector.push_back("BEST rigid registration using: RIGID + DIFFEOMORPHIC + RIGID");
+
             double val_rigid_diffeo;
             RigidTransformType::Pointer rigid_diffeo_rigid_trans=nullptr;
             float val_CC_rigid, val_MI_rigid;
 
-            RigidTransformType::Pointer rigid_CC=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"CC",0.4);
-            RigidTransformType::Pointer rigid_MI=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"MI",0.4);
+            RigidTransformType::Pointer rigid_CC=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"CC",0.25,0);
+            //RigidTransformType::Pointer rigid_MI=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"MI",0.4,0,nullptr,disable_MI_mt);
+            RigidTransformType::Pointer rigid_MI=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"MSD",0.25,1);
 
             {
                 ResampleImageFilterType::Pointer resampleFilter = ResampleImageFilterType::New();
@@ -904,10 +955,10 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
             }
 
 
-            ImageType3D::Pointer new_img=nullptr;
+            ImageType3D::Pointer new_img=nullptr , after_preproc_b0_up=nullptr, after_preproc_b0_down=nullptr ;
             for(int iter=0; iter<Niter;iter++)
             {
-                rigid_diffeo_rigid_trans =  DiffeoThenRigid(b0_up_img,  b0_down_img, rigid_diffeo_rigid_trans, val_rigid_diffeo,new_img);
+                rigid_diffeo_rigid_trans =  DiffeoThenRigid(b0_up_img,  b0_down_img, rigid_diffeo_rigid_trans, val_rigid_diffeo,new_img,after_preproc_b0_up,after_preproc_b0_down);
             }
             imgs.push_back(new_img);
             vals.push_back(val_rigid_diffeo);
@@ -915,6 +966,11 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
             (*stream)<<"Rigid+Diffeo+Rigid  similarity: " << val_rigid_diffeo<<std::endl;
             (*stream)<<"Rigid+Diffeo+Rigid  trans: " << rigid_diffeo_rigid_trans->GetParameters()<<std::endl;
+
+            #ifdef JOANAH_VERSION
+                        writeImageD<ImageType3D>(after_preproc_b0_up,proc_folder+"/blip_up_b0_temp_preproc_R_D_R.nii");
+                        writeImageD<ImageType3D>(after_preproc_b0_down,proc_folder+"/blip_down_b0_temp_preproc_R_D_R.nii");
+            #endif
         }
         /////////////////////////////////////////////////////////////////////////////////////////
 
@@ -922,10 +978,15 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
 
 
-/*
+#ifdef JOANAH_VERSION
+        {
+            std::cout<<"JOANAH VERSION"<<std::endl;
          /////////////////////////////////////////////////////////////////////////////////////////
         //and finally check if phase-encoding affine + diffeo + rigid is the best
+        if(rigid_method_string=="" || rigid_method_string=="PA_D_R")
         {
+            messages_string_vector.push_back("BEST rigid registration using: PHASEAFFINE + DIFFEOMORPHIC + RIGID");
+
             float val_CC_affine, val_MI_affine;
             double val_affine_diffeo;
             RigidPhaseScaleTransformType::Pointer affine_diffeo_rigid_trans=nullptr;
@@ -993,10 +1054,10 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
             final_rigid->SetRotation(affine_diffeo_rigid_trans->GetAngleX(),affine_diffeo_rigid_trans->GetAngleY(),affine_diffeo_rigid_trans->GetAngleZ());
             final_rigid->SetTranslation(affine_diffeo_rigid_trans->GetTranslation());
 
-            ImageType3D::Pointer new_img=nullptr;
+            ImageType3D::Pointer new_img=nullptr , after_preproc_b0_up=nullptr, after_preproc_b0_down=nullptr ;
             for(int iter=0; iter<Niter;iter++)
             {
-                RigidTransformType::Pointer temp_rigid=  DiffeoThenRigid(b0_up_img,  b0_down_img, temp_affine, val_affine_diffeo,new_img);
+                RigidTransformType::Pointer temp_rigid=  DiffeoThenRigid(b0_up_img,  b0_down_img, temp_affine, val_affine_diffeo,new_img,after_preproc_b0_up,after_preproc_b0_down);
                 temp_affine->Compose(temp_rigid);
                 final_rigid->Compose(temp_rigid);
             }
@@ -1007,6 +1068,11 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
             (*stream)<<"PhaseAffine+Diffeo+Rigid  similarity: " << val_affine_diffeo<<std::endl;
             (*stream)<<"PhaseAffine+Diffeo+Rigid  trans: " << temp_affine->GetParameters()<<std::endl;
+
+            #ifdef JOANAH_VERSION
+                            writeImageD<ImageType3D>(after_preproc_b0_up,proc_folder+"/blip_up_b0_temp_preproc_PA_D_R.nii");
+                            writeImageD<ImageType3D>(after_preproc_b0_down,proc_folder+"/blip_down_b0_temp_preproc_PA_D_R.nii");
+            #endif
         }
         /////////////////////////////////////////////////////////////////////////////////////////
 
@@ -1017,7 +1083,10 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
         ///////////////////////////////////////////////////////////////////////////////////////////////
         //Check if translationXZ+PhaseAffine+diffeo+rigid is better
+        if(rigid_method_string=="" || rigid_method_string=="TXZ_PA_D_R")
         {
+            messages_string_vector.push_back("BEST rigid registration using: TRANSLATIONXZ + PHASEAFFINE + DIFFEOMORPHIC + RIGID");
+
             double val_translationXZ_affine_diffeo;
             RigidPhaseScaleTransformType::Pointer translationXZ_affine_diffeo_rigid_trans=nullptr;
             AffineTransformType::Pointer temp_affine=AffineTransformType::New();
@@ -1094,10 +1163,10 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
             final_rigid->SetRotation(translationXZ_affine_diffeo_rigid_trans->GetAngleX(),translationXZ_affine_diffeo_rigid_trans->GetAngleY(),translationXZ_affine_diffeo_rigid_trans->GetAngleZ());
             final_rigid->SetTranslation(translationXZ_affine_diffeo_rigid_trans->GetTranslation());
 
-            ImageType3D::Pointer new_img=nullptr;
+            ImageType3D::Pointer new_img=nullptr , after_preproc_b0_up=nullptr, after_preproc_b0_down=nullptr ;
             for(int iter=0; iter<Niter;iter++)
             {
-                RigidTransformType::Pointer temp_rigid= DiffeoThenRigid(b0_up_img,  b0_down_img, temp_affine, val_translationXZ_affine_diffeo,new_img);
+                RigidTransformType::Pointer temp_rigid= DiffeoThenRigid(b0_up_img,  b0_down_img, temp_affine, val_translationXZ_affine_diffeo,new_img,after_preproc_b0_up,after_preproc_b0_down);
                 temp_affine->Compose(temp_rigid);
                 final_rigid->Compose(temp_rigid);
             }
@@ -1109,6 +1178,11 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
             (*stream)<<"TranslationXZ+PhaseAffine+Diffeo+Rigid  similarity: " << val_translationXZ_affine_diffeo<<std::endl;
             (*stream)<<"TranslationXZ+PhaseAffine+Diffeo+Rigid  trans: " << temp_affine->GetParameters()<<std::endl;
+
+            #ifdef JOANAH_VERSION
+                            writeImageD<ImageType3D>(after_preproc_b0_up,proc_folder+"/blip_up_b0_temp_preproc_TXZ_PA_D_R.nii");
+                            writeImageD<ImageType3D>(after_preproc_b0_down,proc_folder+"/blip_down_b0_temp_preproc_TXZ_PA_D_R.nii");
+            #endif
         }
         //////////////////////////////////////////////////////////////////////////////////////////
 
@@ -1117,8 +1191,10 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
         ///////////////////////////////////////////////////////////////////////////////////////////////
         //Check if translationXZ+Rigid+PhaseAffine+diffeo+rigid is better
-
+        if(rigid_method_string=="" || rigid_method_string=="TXZ_R_PA_D_R")
         {
+            messages_string_vector.push_back("BEST rigid registration using: TRANSLATIONXZ + RIGID + PHASEAFFINE + DIFFEOMORPHIC + RIGID");
+
             float val_CC_transXZ_rigid_affine, val_MI_transXZ_rigid_affine;
 
             double val_translationXZ_rigid_affine_diffeo;
@@ -1127,7 +1203,7 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
             temp_affine->SetIdentity();
 
             RigidTransformType::Pointer rigid_CC=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"CC",0.4,0,translationXZ_first_trans);
-            RigidTransformType::Pointer rigid_MI=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"MI",0.4,0,translationXZ_first_trans);
+            RigidTransformType::Pointer rigid_MI=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"MI",0.4,0,translationXZ_first_trans,disable_MI_mt);
 
             RigidPhaseScaleTransformType::Pointer affine_CC=RigidScaleShearRegisterImages(b0_up_img,b0_down_img,phase_dim ,"CC",0.25,rigid_CC);
             RigidPhaseScaleTransformType::Pointer affine_MI=RigidScaleShearRegisterImages(b0_up_img,b0_down_img,phase_dim ,"MI",0.25,rigid_MI);
@@ -1192,10 +1268,10 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
             final_rigid->SetRotation(translationXZ_rigid_affine_diffeo_rigid_trans->GetAngleX(),translationXZ_rigid_affine_diffeo_rigid_trans->GetAngleY(),translationXZ_rigid_affine_diffeo_rigid_trans->GetAngleZ());
             final_rigid->SetTranslation(translationXZ_rigid_affine_diffeo_rigid_trans->GetTranslation());
 
-            ImageType3D::Pointer new_img=nullptr;
+            ImageType3D::Pointer new_img=nullptr , after_preproc_b0_up=nullptr, after_preproc_b0_down=nullptr ;
             for(int iter=0; iter<Niter;iter++)
             {
-                RigidTransformType::Pointer temp_rigid= DiffeoThenRigid(b0_up_img,  b0_down_img, temp_affine, val_translationXZ_rigid_affine_diffeo,new_img);
+                RigidTransformType::Pointer temp_rigid= DiffeoThenRigid(b0_up_img,  b0_down_img, temp_affine, val_translationXZ_rigid_affine_diffeo,new_img,after_preproc_b0_up,after_preproc_b0_down);
                 temp_affine->Compose(temp_rigid);
                 final_rigid->Compose(temp_rigid);
             }
@@ -1206,6 +1282,11 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
             (*stream)<<"TranslationXZ+Rigid+PhaseAffine+Diffeo+Rigid  similarity: " << val_translationXZ_rigid_affine_diffeo<<std::endl;
             (*stream)<<"TranslationXZ+Rigid+PhaseAffine+Diffeo+Rigid  trans: " << temp_affine->GetParameters()<<std::endl;
+
+            #ifdef JOANAH_VERSION
+                            writeImageD<ImageType3D>(after_preproc_b0_up,proc_folder+"/blip_up_b0_temp_preproc_TXZ_R_PA_D_R.nii");
+                            writeImageD<ImageType3D>(after_preproc_b0_down,proc_folder+"/blip_down_b0_temp_preproc_TXZ_R_PA_D_R.nii");
+            #endif
         }
         //////////////////////////////////////////////////////////////////////////////////////////
 
@@ -1214,8 +1295,10 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
         ///////////////////////////////////////////////////////////////////////////////////////////////
         //Check if Rigid+PhaseAffine+diffeo+rigid is better
-
+        if(rigid_method_string=="" || rigid_method_string=="R_PA_D_R")
         {
+            messages_string_vector.push_back("BEST rigid registration using: RIGID + PHASEAFFINE + DIFFEOMORPHIC + RIGID");
+
             double val_rigid_affine_diffeo;
             RigidPhaseScaleTransformType::Pointer rigid_affine_diffeo_rigid_trans=nullptr;
             AffineTransformType::Pointer temp_affine=AffineTransformType::New();
@@ -1284,10 +1367,10 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
             final_rigid->SetRotation(rigid_affine_diffeo_rigid_trans->GetAngleX(),rigid_affine_diffeo_rigid_trans->GetAngleY(),rigid_affine_diffeo_rigid_trans->GetAngleZ());
             final_rigid->SetTranslation(rigid_affine_diffeo_rigid_trans->GetTranslation());
 
-            ImageType3D::Pointer new_img=nullptr;
+            ImageType3D::Pointer new_img=nullptr , after_preproc_b0_up=nullptr, after_preproc_b0_down=nullptr ;
             for(int iter=0; iter<Niter;iter++)
             {
-                RigidTransformType::Pointer temp_rigid= DiffeoThenRigid(b0_up_img,  b0_down_img, temp_affine, val_rigid_affine_diffeo,new_img);
+                RigidTransformType::Pointer temp_rigid= DiffeoThenRigid(b0_up_img,  b0_down_img, temp_affine, val_rigid_affine_diffeo,new_img,after_preproc_b0_up,after_preproc_b0_down);
                 temp_affine->Compose(temp_rigid);
                 final_rigid->Compose(temp_rigid);
             }
@@ -1297,9 +1380,16 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
 
             (*stream)<<"Rigid+PhaseAffine+Diffeo+Rigid  similarity: " << val_rigid_affine_diffeo<<std::endl;
             (*stream)<<"Rigid+PhaseAffine+Diffeo+Rigid  trans: " << temp_affine->GetParameters()<<std::endl;
+
+            #ifdef JOANAH_VERSION
+                            writeImageD<ImageType3D>(after_preproc_b0_up,proc_folder+"/blip_up_b0_temp_preproc_R_PA_D_R.nii");
+                            writeImageD<ImageType3D>(after_preproc_b0_down,proc_folder+"/blip_down_b0_temp_preproc_R_PA_D_R.nii");
+            #endif
         }
         //////////////////////////////////////////////////////////////////////////////////////
-*/
+
+        }
+#endif
 
 
         //Then pick the best approach
@@ -1307,6 +1397,9 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
         auto it = std::min_element(vals.begin(), vals.end());
         int index = std::distance(vals.begin(), it);
 
+        (*stream)<<messages_string_vector[index]<<std::endl;
+
+        /*
         switch(index)
         {
             case 0: (*stream)<< "BEST rigid registration using: DIFFEOMORPHIC + RIGID "<<std::endl; break;
@@ -1318,6 +1411,7 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
             case 6: (*stream)<< "BEST rigid registration using: TRANSLATIONXZ + RIGID + PHASEAFFINE + DIFFEOMORPHIC + RIGID"<<std::endl; break;
             case 7: (*stream)<< "BEST rigid registration using: RIGID + PHASEAFFINE + DIFFEOMORPHIC + RIGID"<<std::endl; break;
         }
+        */
 
         final_trans= rigids[index];
         initial_corrected_b0= imgs[index];
@@ -1328,20 +1422,16 @@ DRBUDDI::RigidTransformType::Pointer DRBUDDI::RigidDiffeoRigidRegisterB0DownToB0
         double val_rigid_diffeo;
         RigidTransformType::Pointer rigid_diffeo_rigid_trans=nullptr;
         {
-            RigidTransformType::Pointer rigid_CC=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"CC",parser->getRigidLR());
+            RigidTransformType::Pointer rigid_CC=RigidRegisterImagesEuler(b0_up_img,b0_down_img,"CC",parser->getRigidLR(),0,nullptr,disable_MI_mt);
 
 
-            ImageType3D::Pointer new_img=nullptr;
-            final_trans =  DiffeoThenRigid(b0_up_img,  b0_down_img, rigid_diffeo_rigid_trans, val_rigid_diffeo,new_img);
+            ImageType3D::Pointer new_img=nullptr, after_b0_up=nullptr,after_b0_down=nullptr;
+            final_trans =  DiffeoThenRigid(b0_up_img,  b0_down_img, rigid_diffeo_rigid_trans, val_rigid_diffeo,new_img,after_b0_up,after_b0_down);
             initial_corrected_b0=new_img;
         }
     }
 
-
-
-
-
-    return final_trans;
+  return final_trans;
 }
 
 
@@ -1410,6 +1500,38 @@ ImageType3D::Pointer DRBUDDI::PreprocessImage(  ImageType3D::ConstPointer  input
     return outputImage;
 }
 
+
+double DRBUDDI::ComputeCCSimilarity(ImageType3D::Pointer fixed_img, ImageType3D::Pointer moving_img, itk::Transform<double,3>::Pointer trans)
+{
+    // 2. Set up the Correlation Metric
+    using MetricType = itk::CorrelationImageToImageMetricv4<ImageType3D, ImageType3D>;
+    auto metric = MetricType::New();
+
+    metric->SetFixedImage(fixed_img);
+    metric->SetMovingImage(moving_img);
+
+    // 3. Use an Identity Transform (assumes images are already in the same physical space)
+
+    if(trans)
+        metric->SetMovingTransform(trans);
+    else
+    {
+        using TransformType = itk::IdentityTransform<double, 3>;
+        auto transform = TransformType::New();
+        metric->SetMovingTransform(transform);
+    }
+
+    // 4. Set the interpolator
+    using InterpolatorType = itk::LinearInterpolateImageFunction<ImageType3D, double>;
+    auto interpolator = InterpolatorType::New();
+    metric->SetMovingInterpolator(interpolator);
+
+
+
+    metric->Initialize();
+    double value = metric->GetValue();
+    return value;
+}
 
 void DRBUDDI::Step1_RigidRegistration()
 {
@@ -1520,7 +1642,7 @@ void DRBUDDI::Step1_RigidRegistration()
             {
                 ImageType3D::IndexType ind3= it.GetIndex();
                 it.Set(it.Get()* str_img_orig->GetPixel(ind3)*4 + str_img_orig->GetPixel(ind3));
-            }
+            }            
         }
         {
             double mn= std::numeric_limits<float>::max();
@@ -1536,12 +1658,14 @@ void DRBUDDI::Step1_RigidRegistration()
             }
         }
 
-
         str_img=PreprocessImage(str_img,0,1,0,1);
         initial_corrected_b0=PreprocessImage(initial_corrected_b0,0,1,0,1);
 
         RigidTransformType::Pointer rigid_trans1= RigidRegisterImagesEuler( initial_corrected_b0,  str_img, "CC",parser->getRigidLR());
         RigidTransformType::Pointer rigid_trans2= RigidRegisterImagesEuler( initial_corrected_b0,  str_img,"MI",parser->getRigidLR());
+
+        double CC_val= ComputeCCSimilarity(initial_corrected_b0,str_img, rigid_trans1);
+        double MI_val= ComputeCCSimilarity(initial_corrected_b0,str_img, rigid_trans2);
 
         auto params1= rigid_trans1->GetParameters();
         auto params2= rigid_trans2->GetParameters();
@@ -1552,11 +1676,14 @@ void DRBUDDI::Step1_RigidRegistration()
                 p1[3]*p1[3]/400. + p1[4]*p1[4]/400. + p1[5]*p1[5]/400. ;
 
         RigidTransformType::Pointer rigid_trans=nullptr;
-        (*stream)<<"R1: "<< params1<<std::endl;
-        (*stream)<<"R2: "<< params2<<std::endl;
+        (*stream)<<"CC sim: " << CC_val << " " << "transCC: "<< params1<<std::endl;
+        (*stream)<<"MI sim: " << MI_val << " " << "transMI: "<< params2<<std::endl;
         (*stream)<<"MI vs CC diff: "<< diff<<std::endl;
         if(diff<0.005)
-            rigid_trans=rigid_trans2;
+            if(CC_val<MI_val)
+                rigid_trans=rigid_trans1;
+            else
+                rigid_trans=rigid_trans2;
         else
         {
             (*stream)<<"Could not compute the rigid transformation from the structural imageto b=0 image... Starting multistart.... This could take a while"<<std::endl;
@@ -1573,15 +1700,119 @@ void DRBUDDI::Step1_RigidRegistration()
             new_res[2]= str_img->GetSpacing()[2] * 2;
             ImageType3D::Pointer str2= resample_3D_image(str_img,new_res,dummy,"Linear");
 
-            std::cout<<"Doing multi start..."<<std::endl;
-            rigid_trans1=MultiStartRigidSearch(b02,  str2,"multi");
-            //rigid_trans= RigidRegisterImagesEuler( initial_corrected_b0,  str_img, new_metric_type,parser->getRigidLR(),rigid_trans1);
-            rigid_trans= RigidRegisterImagesEuler( initial_corrected_b0,  str_img,"multi" ,parser->getRigidLR(),1,rigid_trans1);
+            RigidTransformType::Pointer rigid_trans_temp=RigidRegisterImagesEuler( b02,  str2,"multi" ,parser->getRigidLR()/2.,0);
+            double multi_temp_val= ComputeCCSimilarity(initial_corrected_b0,str_img,rigid_trans_temp);
+            (*stream)<<"Multi_low_res sim: " << multi_temp_val << " " << " trans_multi_lowres: "<< rigid_trans_temp->GetParameters() <<std::endl;
 
+            rigid_trans= RigidRegisterImagesEuler( initial_corrected_b0,  str_img,"multi" ,parser->getRigidLR()/4.,1,rigid_trans_temp);
+            double multi_powell_val= ComputeCCSimilarity(initial_corrected_b0,  str_img, rigid_trans);
+            (*stream)<<"Multi_powell sim: " << multi_powell_val << " " << " trans_multi: "<< rigid_trans->GetParameters()<<std::endl;
+
+
+            if( (multi_powell_val>multi_temp_val)  || (multi_powell_val>MI_val) || (multi_powell_val>CC_val)   )
+            {
+                (*stream)<<"Still failing str to b0 registration.. Trying a few other things..."<<std::endl;
+                RigidTransformType::Pointer sofar_best_trans=nullptr;
+                double best_val=1;
+                if(multi_temp_val<MI_val && multi_temp_val<CC_val)
+                {
+                    best_val=multi_temp_val;
+                    sofar_best_trans= rigid_trans_temp;
+                }
+                else
+                {
+                    if(MI_val<multi_temp_val && MI_val<CC_val)
+                    {
+                        best_val=MI_val;
+                        sofar_best_trans= rigid_trans2;
+                    }
+                    else
+                    {
+                        best_val=CC_val;
+                        sofar_best_trans= rigid_trans1;
+                    }
+                }
+
+                using DuplicatorType=itk::ImageDuplicator<ImageType3D>;
+                ImageType3D::Pointer b02a, str2a;
+                {
+                    using GaussianSmoothingOperatorType = itk::GaussianOperator<float, 3>;
+                    GaussianSmoothingOperatorType gaussianSmoothingOperator;
+
+                    using GaussianSmoothingSmootherType = itk::NeighborhoodOperatorImageFilter<ImageType3D,ImageType3D>;
+                    typename GaussianSmoothingSmootherType::Pointer smoother = GaussianSmoothingSmootherType::New();
+
+                    DuplicatorType::Pointer duplicator = DuplicatorType::New();
+                    duplicator->SetInputImage( initial_corrected_b0 );
+                    duplicator->Update();
+                    ImageType3D::Pointer smoothImg = duplicator->GetOutput();
+
+                    for( int d = 0; d < 3; d++ )
+                    {
+                        // smooth along this dimension
+                        gaussianSmoothingOperator.SetDirection( d );
+                        gaussianSmoothingOperator.SetVariance( 2 );
+                        gaussianSmoothingOperator.SetMaximumError( 0.01 );
+                        gaussianSmoothingOperator.SetMaximumKernelWidth( 31 );
+                        gaussianSmoothingOperator.CreateDirectional();
+
+                        // todo: make sure we only smooth within the buffered region
+                        smoother->SetOperator( gaussianSmoothingOperator );
+                        smoother->SetInput( smoothImg);
+                        smoother->SetNumberOfWorkUnits(TORTOISE::GetNAvailableCores());
+                        smoother->Update();
+                        b02a= smoother->GetOutput();
+                    }
+                }
+                {
+                    using GaussianSmoothingOperatorType = itk::GaussianOperator<float, 3>;
+                    GaussianSmoothingOperatorType gaussianSmoothingOperator;
+
+                    using GaussianSmoothingSmootherType = itk::NeighborhoodOperatorImageFilter<ImageType3D,ImageType3D>;
+                    typename GaussianSmoothingSmootherType::Pointer smoother = GaussianSmoothingSmootherType::New();
+                    DuplicatorType::Pointer duplicator = DuplicatorType::New();
+                    duplicator->SetInputImage( str_img );
+                    duplicator->Update();
+                    ImageType3D::Pointer smoothImg = duplicator->GetOutput();
+
+                    for( int d = 0; d < 3; d++ )
+                    {
+                        // smooth along this dimension
+                        gaussianSmoothingOperator.SetDirection( d );
+                        gaussianSmoothingOperator.SetVariance( 4 );
+                        gaussianSmoothingOperator.SetMaximumError( 0.01 );
+                        gaussianSmoothingOperator.SetMaximumKernelWidth( 31 );
+                        gaussianSmoothingOperator.CreateDirectional();
+
+                        // todo: make sure we only smooth within the buffered region
+                        smoother->SetOperator( gaussianSmoothingOperator );
+                        smoother->SetInput( smoothImg);
+                        smoother->SetNumberOfWorkUnits(TORTOISE::GetNAvailableCores());
+                        smoother->Update();
+                        str2a= smoother->GetOutput();
+                    }
+                }
+
+                rigid_trans= RigidRegisterImagesEuler( b02a,  str2a,"multi" ,parser->getRigidLR(),0,sofar_best_trans);
+                double final_val = ComputeCCSimilarity(initial_corrected_b0,str_img, rigid_trans);
+                (*stream)<<"Final sim: " << final_val << " " << " final_multi: "<< rigid_trans->GetParameters()<<std::endl;
+                if(final_val> best_val)
+                {
+                    rigid_trans=sofar_best_trans;
+                }
+            }
         }
 
-
         (*stream)<<"Rigid transformation: " << rigid_trans->GetParameters()<<std::endl;
+
+        {
+            std::string trans_name= proc_folder + std::string("/str_to_bup_rigidtrans_DRBUDDI.hdf5");
+            typedef itk::TransformFileWriterTemplate< double > TransformWriterType;
+            TransformWriterType::Pointer trwriter = TransformWriterType::New();
+            trwriter->SetInput(rigid_trans);
+            trwriter->SetFileName(trans_name);
+            trwriter->Update();
+        }
 
         {
             ResampleImageFilterType::Pointer resampleFilter3 = ResampleImageFilterType::New();

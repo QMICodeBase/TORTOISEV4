@@ -65,6 +65,10 @@ public:
 
     int getNumberOfCores();
 
+#ifdef JOANAH_VERSION
+    std::string getJoanahDRBUDDIRigidMethodString();
+#endif
+
 protected:
     void InitializeCommandLineOptions();
 

@@ -29,7 +29,9 @@
 #include "itkTransformFileWriter.h"
 #include "itkTransformFactory.h"
 #include "itkInvertDisplacementFieldImageFilterOkan.h"
-
+#include "itkTransformFileReader.h"
+#include "itkGaussianOperator.h"
+#include "itkNeighborhoodOperatorImageFilter.h"
 
 
 
@@ -466,6 +468,9 @@ void TORTOISE::UpdateSettingsFromCommandLine()
     RegistrationSettings::get().setValue<std::string>("DRBUDDI_rigid_metric_type",parser->getRigidMetricType());
     RegistrationSettings::get().setValue<float>("DRBUDDI_rigid_metric_learning_rate",parser->getRigidLR());
     RegistrationSettings::get().setValue<int>("DRBUDDI_DWI_bval_tensor_fitting",parser->getDWIBvalue());
+#ifdef JOANAH_VERSION
+    RegistrationSettings::get().setValue<std::string>("DRBUDDI_JOANAH_override_rigid_reg_method",parser->getJoanahDRBUDDIRigidMethodString());
+#endif
 
     RegistrationSettings::get().setValue<std::string>("output",parser->getOutputName());
     RegistrationSettings::get().setValue<std::string>("output_orientation",parser->getOutputOrientation());
@@ -1179,151 +1184,190 @@ void TORTOISE::AlignB0ToReorientation()
 
         if(reorientation_name=="")
         {
-            RigidTransformType::Pointer rigid_trans1= RigidRegisterImagesEuler( target_img,  b0_img, "CC",parser->getRigidLR());
-            RigidTransformType::Pointer rigid_trans2= RigidRegisterImagesEuler( target_img,  b0_img, "MI",parser->getRigidLR());
-
-            auto params1= rigid_trans1->GetParameters();
-            auto params2= rigid_trans2->GetParameters();
-            auto p1=params1-params2;
-
-            double diff=0;
-            diff+= p1[0]*p1[0] + p1[1]*p1[1] +  p1[2]*p1[2] +
-                    p1[3]*p1[3]/400. + p1[4]*p1[4]/400. + p1[5]*p1[5]/400. ;
-
-            RigidTransformType::Pointer rigid_trans=nullptr;
-            (*stream)<<"R1: "<< params1<<std::endl;
-            (*stream)<<"R2: "<< params2<<std::endl;
-            (*stream)<<"CC vs MI diff: "<< diff<<std::endl;
-
-
-            if(diff<0.005)
-                b0_to_str_trans=rigid_trans2;
-            else
+            RigidTransformType::Pointer init_trans=nullptr;
+            if(fs::exists(this->temp_proc_folder + std::string("/str_to_bup_rigidtrans_DRBUDDI.hdf5")) && parser->getStructuralNames().size()!=0)
             {
-                (*stream)<<"Could not compute the rigid transformation from the structural imageto b=0 image... Starting multistart.... This could take a while"<<std::endl;
-                (*stream)<<"Better be safe than sorry, right?"<<std::endl;
+                using TransformReaderType =itk::TransformFileReaderTemplate< double > ;
+                TransformReaderType::Pointer reader = TransformReaderType::New();
+                reader->SetFileName(this->temp_proc_folder + std::string("/str_to_bup_rigidtrans_DRBUDDI.hdf5"));
+                reader->Update();
+                const TransformReaderType::TransformListType * transforms =       reader->GetTransformList();
+                TransformReaderType::TransformListType::const_iterator it      = transforms->begin();
+                RigidTransformType::Pointer str2b0_trans = static_cast< RigidTransformType * >( (*it).GetPointer() );
+                init_trans= RigidTransformType::New();
+                str2b0_trans->GetInverse(init_trans);
+            }
 
-                RigidTransformType::Pointer rigid_trans1a= RigidRegisterImagesEuler( b0_img, target_img,  "CC",parser->getRigidLR());
-                RigidTransformType::ParametersType b1= rigid_trans1a->GetParameters();
+            DRBUDDI temp_buddi;
 
-                p1[0]= params1[0]+ b1[0];
-                p1[1]= params1[1]+ b1[1];
-                p1[2]= params1[2]+ b1[2];
-                double diff1= p1[0]*p1[0] + p1[1]*p1[1] +  p1[2]*p1[2] ;
+            ImageType3D::Pointer target_img2=temp_buddi.PreprocessImage(target_img,0,1,0,1);
+            b0_img=temp_buddi.PreprocessImage(b0_img,0,1,0,1);
 
+            if(init_trans)
+            {
+                RigidTransformType::Pointer rigid_trans_CC= RigidRegisterImagesEuler( target_img2,  b0_img, "CC",parser->getRigidLR()/4,0,init_trans);
+                RigidTransformType::Pointer rigid_trans_MI= RigidRegisterImagesEuler( target_img2,  b0_img, "MI",parser->getRigidLR()/4.,0,init_trans);
+                double CC_val=temp_buddi.ComputeCCSimilarity(target_img2,b0_img,rigid_trans_CC);
+                double MI_val=temp_buddi.ComputeCCSimilarity(target_img2,b0_img,rigid_trans_MI);
 
-                RigidTransformType::Pointer rigid_trans2a= RigidRegisterImagesEuler( b0_img, target_img, "MI",parser->getRigidLR());
-                RigidTransformType::ParametersType b2= rigid_trans2a->GetParameters();
-
-                p1[0]= params2[0]+ b2[0];
-                p1[1]= params2[1]+ b2[1];
-                p1[2]= params2[2]+ b2[2];
-                double diff2= p1[0]*p1[0] + p1[1]*p1[1] +  p1[2]*p1[2] ;
-                (*stream)<< "diff1 "<<diff1 << " diff2 " <<diff2 <<std::endl;
-
-                (*stream)<< "Trans CC F" << rigid_trans1->GetParameters()<<std::endl;
-                (*stream)<< "Trans CC B" << rigid_trans1a->GetParameters()<<std::endl;
-                (*stream)<< "Trans MI F" << rigid_trans2->GetParameters()<<std::endl;
-                (*stream)<< "Trans MI B" << rigid_trans2a->GetParameters()<<std::endl;
-
-                std::string new_metric_type="MI";
-                if(diff1< diff2)
+                double init_val = temp_buddi.ComputeCCSimilarity(target_img2,b0_img,init_trans);
+                (*stream)<<"Init val: "<<init_val << " CC_val: "<<CC_val << " MI_val: "<<MI_val<<std::endl;
+                if(init_val< CC_val && init_val < MI_val)
                 {
-                    (*stream)<< "CC was determined to be more robust than MI. Switching..."<<std::endl;
-                    new_metric_type="CC";
-                }
-
-                if(diff1< diff2)
-                {
-                    if(diff1<0.001)
-                    {
-                        b1[0]= (params1[0] - b1[0])/2.;
-                        b1[1]= (params1[1] - b1[1])/2.;
-                        b1[2]= (params1[2] - b1[2])/2.;
-                        b1[3]= (params1[3] );
-                        b1[4]= (params1[4] );
-                        b1[5]= (params1[5] );
-                        rigid_trans1->SetParameters(b1);
-
-                        b0_to_str_trans= RigidRegisterImagesEuler( target_img,  b0_img, "CC",parser->getRigidLR(),true, rigid_trans1);
-                    }
-                    else
-                    {
-                        if(diff2<0.001)
-                        {
-                            b2[0]= (params2[0] - b2[0])/2.;
-                            b2[1]= (params2[1] - b2[1])/2.;
-                            b2[2]= (params2[2] - b2[2])/2.;
-                            b2[3]= (params2[3] );
-                            b2[4]= (params2[4] );
-                            b2[5]= (params2[5] );
-                            rigid_trans2->SetParameters(b2);
-
-                            b0_to_str_trans= RigidRegisterImagesEuler( target_img,  b0_img, "MI",parser->getRigidLR(),true,rigid_trans2);
-                        }
-                        else
-                        {
-
-                            std::vector<float> new_res; new_res.resize(3);
-                            new_res[0]= b0_img->GetSpacing()[0] * 2;
-                            new_res[1]= b0_img->GetSpacing()[1] * 2;
-                            new_res[2]= b0_img->GetSpacing()[2] * 2;
-                            std::vector<float> dummy;
-                            ImageType3D::Pointer b02= resample_3D_image(b0_img,new_res,dummy,"Linear");
-                            new_res[0]= target_img->GetSpacing()[0] * 2;
-                            new_res[1]= target_img->GetSpacing()[1] * 2;
-                            new_res[2]= target_img->GetSpacing()[2] * 2;
-                            ImageType3D::Pointer str2= resample_3D_image(target_img,new_res,dummy,"Linear");
-
-                            rigid_trans1=MultiStartRigidSearch(str2,b02,new_metric_type);
-                            b0_to_str_trans= RigidRegisterImagesEuler( target_img, b0_img, new_metric_type  ,parser->getRigidLR()/2.,rigid_trans1);
-                        }
-                    }
+                    b0_to_str_trans=init_trans;
                 }
                 else
                 {
-                    if(diff2<0.001)
+                    if(MI_val<init_val && MI_val < CC_val)
                     {
-                        b2[0]= (params2[0] - b2[0])/2.;
-                        b2[1]= (params2[1] - b2[1])/2.;
-                        b2[2]= (params2[2] - b2[2])/2.;
-                        b2[3]= (params2[3] );
-                        b2[4]= (params2[4] );
-                        b2[5]= (params2[5] );
-                        rigid_trans2->SetParameters(b2);
-
-                        b0_to_str_trans= RigidRegisterImagesEuler( target_img,  b0_img, "MI",parser->getRigidLR(),true,rigid_trans2);
+                        b0_to_str_trans=rigid_trans_MI;
                     }
                     else
                     {
-                        if(diff1<0.001)
+                        b0_to_str_trans=rigid_trans_CC;
+                    }
+                }
+            }
+            else
+            {
+                RigidTransformType::Pointer rigid_trans1= RigidRegisterImagesEuler( target_img2,  b0_img, "CC",parser->getRigidLR());
+                RigidTransformType::Pointer rigid_trans2= RigidRegisterImagesEuler( target_img2,  b0_img, "MI",parser->getRigidLR());
+
+                double CC_val= temp_buddi.ComputeCCSimilarity(target_img2,b0_img, rigid_trans1);
+                double MI_val= temp_buddi.ComputeCCSimilarity(target_img2,b0_img, rigid_trans2);
+
+                auto params1= rigid_trans1->GetParameters();
+                auto params2= rigid_trans2->GetParameters();
+                auto p1=params1-params2;
+
+                double diff=0;
+                diff+= p1[0]*p1[0] + p1[1]*p1[1] +  p1[2]*p1[2] +
+                        p1[3]*p1[3]/400. + p1[4]*p1[4]/400. + p1[5]*p1[5]/400. ;
+
+                RigidTransformType::Pointer rigid_trans=nullptr;
+                (*stream)<<"CC sim: " << CC_val << " " << "transCC: "<< params1<<std::endl;
+                (*stream)<<"MI sim: " << MI_val << " " << "transMI: "<< params2<<std::endl;
+                (*stream)<<"MI vs CC diff: "<< diff<<std::endl;
+                if(diff<0.005)
+                    if(CC_val<MI_val)
+                        b0_to_str_trans=rigid_trans1;
+                    else
+                        b0_to_str_trans=rigid_trans2;
+                else
+                {
+                    (*stream)<<"Could not compute the rigid transformation from the structural imageto b=0 image... Starting multistart.... This could take a while"<<std::endl;
+                    (*stream)<<"Better be safe than sorry, right?"<<std::endl;
+
+                    std::vector<float> new_res; new_res.resize(3);
+                    new_res[0]= target_img2->GetSpacing()[0] * 2;
+                    new_res[1]= target_img2->GetSpacing()[1] * 2;
+                    new_res[2]= target_img2->GetSpacing()[2] * 2;
+                    std::vector<float> dummy;
+                    ImageType3D::Pointer b02= resample_3D_image(target_img2,new_res,dummy,"Linear");
+                    new_res[0]= b0_img->GetSpacing()[0] * 2;
+                    new_res[1]= b0_img->GetSpacing()[1] * 2;
+                    new_res[2]= b0_img->GetSpacing()[2] * 2;
+                    ImageType3D::Pointer str2= resample_3D_image(b0_img,new_res,dummy,"Linear");
+
+                    RigidTransformType::Pointer rigid_trans_temp=RigidRegisterImagesEuler( b02,  str2,"multi" ,parser->getRigidLR()/2.,0);
+                    double multi_temp_val= temp_buddi.ComputeCCSimilarity(target_img2,b0_img,rigid_trans_temp);
+                    (*stream)<<"Multi_low_res sim: " << multi_temp_val << " " << " trans_multi_lowres: "<< rigid_trans_temp->GetParameters() <<std::endl;
+
+                    b0_to_str_trans= RigidRegisterImagesEuler( target_img2,  b0_img,"multi" ,parser->getRigidLR()/4.,1,rigid_trans_temp);
+                    double multi_powell_val= temp_buddi.ComputeCCSimilarity(target_img2,  b0_img, b0_to_str_trans);
+                    (*stream)<<"Multi_powell sim: " << multi_powell_val << " " << " trans_multi: "<< b0_to_str_trans->GetParameters()<<std::endl;
+
+
+                    if( (multi_powell_val>multi_temp_val)  || (multi_powell_val>MI_val) || (multi_powell_val>CC_val)   )
+                    {
+                        (*stream)<<"Still failing str to b0 registration.. Trying a few other things..."<<std::endl;
+                        RigidTransformType::Pointer sofar_best_trans=nullptr;
+                        double best_val=1;
+                        if(multi_temp_val<MI_val && multi_temp_val<CC_val)
                         {
-                            b1[0]= (params1[0] - b1[0])/2.;
-                            b1[1]= (params1[1] - b1[1])/2.;
-                            b1[2]= (params1[2] - b1[2])/2.;
-                            b1[3]= (params1[3] );
-                            b1[4]= (params1[4] );
-                            b1[5]= (params1[5] );
-                            rigid_trans1->SetParameters(b1);
-
-                            b0_to_str_trans= RigidRegisterImagesEuler( target_img,  b0_img, "CC",parser->getRigidLR(),true, rigid_trans1);
+                            best_val=multi_temp_val;
+                            sofar_best_trans= rigid_trans_temp;
                         }
-
                         else
                         {
-                            std::vector<float> new_res; new_res.resize(3);
-                            new_res[0]= b0_img->GetSpacing()[0] * 2;
-                            new_res[1]= b0_img->GetSpacing()[1] * 2;
-                            new_res[2]= b0_img->GetSpacing()[2] * 2;
-                            std::vector<float> dummy;
-                            ImageType3D::Pointer b02= resample_3D_image(b0_img,new_res,dummy,"Linear");
-                            new_res[0]= target_img->GetSpacing()[0] * 2;
-                            new_res[1]= target_img->GetSpacing()[1] * 2;
-                            new_res[2]= target_img->GetSpacing()[2] * 2;
-                            ImageType3D::Pointer str2= resample_3D_image(target_img,new_res,dummy,"Linear");
+                            if(MI_val<multi_temp_val && MI_val<CC_val)
+                            {
+                                best_val=MI_val;
+                                sofar_best_trans= rigid_trans2;
+                            }
+                            else
+                            {
+                                best_val=CC_val;
+                                sofar_best_trans= rigid_trans1;
+                            }
+                        }
 
-                            rigid_trans1=MultiStartRigidSearch(str2,b02,new_metric_type);
-                            b0_to_str_trans= RigidRegisterImagesEuler( target_img, b0_img, new_metric_type  ,parser->getRigidLR()/2.,rigid_trans1);
+                        using DuplicatorType=itk::ImageDuplicator<ImageType3D>;
+                        ImageType3D::Pointer b02a, str2a;
+                        {
+                            using GaussianSmoothingOperatorType = itk::GaussianOperator<float, 3>;
+                            GaussianSmoothingOperatorType gaussianSmoothingOperator;
+
+                            using GaussianSmoothingSmootherType = itk::NeighborhoodOperatorImageFilter<ImageType3D,ImageType3D>;
+                            typename GaussianSmoothingSmootherType::Pointer smoother = GaussianSmoothingSmootherType::New();
+
+                            DuplicatorType::Pointer duplicator = DuplicatorType::New();
+                            duplicator->SetInputImage( target_img2 );
+                            duplicator->Update();
+                            ImageType3D::Pointer smoothImg = duplicator->GetOutput();
+
+                            for( int d = 0; d < 3; d++ )
+                            {
+                                // smooth along this dimension
+                                gaussianSmoothingOperator.SetDirection( d );
+                                gaussianSmoothingOperator.SetVariance( 2 );
+                                gaussianSmoothingOperator.SetMaximumError( 0.01 );
+                                gaussianSmoothingOperator.SetMaximumKernelWidth( 31 );
+                                gaussianSmoothingOperator.CreateDirectional();
+
+                                // todo: make sure we only smooth within the buffered region
+                                smoother->SetOperator( gaussianSmoothingOperator );
+                                smoother->SetInput( smoothImg);
+                                smoother->SetNumberOfWorkUnits(TORTOISE::GetNAvailableCores());
+                                smoother->Update();
+                                str2a= smoother->GetOutput();
+                            }
+                        }
+                        {
+                            using GaussianSmoothingOperatorType = itk::GaussianOperator<float, 3>;
+                            GaussianSmoothingOperatorType gaussianSmoothingOperator;
+
+                            using GaussianSmoothingSmootherType = itk::NeighborhoodOperatorImageFilter<ImageType3D,ImageType3D>;
+                            typename GaussianSmoothingSmootherType::Pointer smoother = GaussianSmoothingSmootherType::New();
+                            DuplicatorType::Pointer duplicator = DuplicatorType::New();
+                            duplicator->SetInputImage( b0_img );
+                            duplicator->Update();
+                            ImageType3D::Pointer smoothImg = duplicator->GetOutput();
+
+                            for( int d = 0; d < 3; d++ )
+                            {
+                                // smooth along this dimension
+                                gaussianSmoothingOperator.SetDirection( d );
+                                gaussianSmoothingOperator.SetVariance( 4 );
+                                gaussianSmoothingOperator.SetMaximumError( 0.01 );
+                                gaussianSmoothingOperator.SetMaximumKernelWidth( 31 );
+                                gaussianSmoothingOperator.CreateDirectional();
+
+                                // todo: make sure we only smooth within the buffered region
+                                smoother->SetOperator( gaussianSmoothingOperator );
+                                smoother->SetInput( smoothImg);
+                                smoother->SetNumberOfWorkUnits(TORTOISE::GetNAvailableCores());
+                                smoother->Update();
+                                b02a= smoother->GetOutput();
+                            }
+                        }
+
+                        b0_to_str_trans= RigidRegisterImagesEuler( str2a,  b02a,"multi" ,parser->getRigidLR(),0,sofar_best_trans);
+                        double final_val = temp_buddi.ComputeCCSimilarity(target_img2,b0_img, b0_to_str_trans);
+                        (*stream)<<"Final sim: " << final_val << " " << " final_multi: "<< b0_to_str_trans->GetParameters()<<std::endl;
+                        if(final_val> best_val)
+                        {
+                            b0_to_str_trans=sofar_best_trans;
                         }
                     }
                 }

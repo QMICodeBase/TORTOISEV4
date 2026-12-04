@@ -307,8 +307,28 @@ void DRBUDDI_PARSERBASE::InitializeCommandLineOptions()
         option->SetModule(6);
         this->AddOption( option );
     }
+    #ifdef JOANAH_VERSION
+    {
+        std::string description = std::string("Manually pick the method for Rigid registration for Joanah. Such as: D_R,  R_D_R, TXZ_PA_D_R and so on...")  ;
+        OptionType::Pointer option = OptionType::New();
+        option->SetLongName( "DRBUDDI_JOANAH_override_rigid_reg_method");
+        option->SetDescription( description );
+        option->SetModule(6);
+        this->AddOption( option );
+    }
+    #endif
 }
 
+#ifdef JOANAH_VERSION
+std::string DRBUDDI_PARSERBASE::getJoanahDRBUDDIRigidMethodString()
+{
+    OptionType::Pointer option = this->GetOption( "DRBUDDI_JOANAH_override_rigid_reg_method");
+    if(option->GetNumberOfFunctions())
+        return option->GetFunction(0)->GetName();
+    else
+        return std::string("");
+}
+#endif
 
 
 bool DRBUDDI_PARSERBASE::getRigidForHeavilyDistorted()
